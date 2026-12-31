@@ -4434,7 +4434,7 @@ struct GallerySheet: View {
 
                 if item.isVideo {
                     if let player {
-                        VideoPlayer(player: player)
+                        NativeVideoPlayerView(player: player)
                     } else {
                         ProgressView()
                     }
@@ -4920,7 +4920,7 @@ struct VideoEditorView: View {
                     ZStack {
                         Color.black
                         if let player {
-                            VideoPlayer(player: player)
+                            NativeVideoPlayerView(player: player)
                                 .scaleEffect(x: edit.mirrorHorizontal ? -1 : 1, y: edit.flipVertical ? -1 : 1)
                                 .rotationEffect(.degrees(Double(edit.rotationDegrees)))
                                 .brightness(edit.exposure * 0.18)
@@ -5260,6 +5260,39 @@ private func editorSlider(_ label: String, value: Binding<Double>, range: Closed
         Slider(value: value, in: range)
             .controlSize(.small)
             .tint(Color.iosYellow)
+    }
+}
+
+// MARK: - Native Video Player (AVPlayerView)
+
+struct NativeVideoPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+    var showsControls: Bool = true
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = showsControls ? .floating : .none
+        view.showsFullScreenToggleButton = showsControls
+        view.videoGravity = .resizeAspect
+        view.allowsPictureInPicturePlayback = false
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+        let desiredStyle: AVPlayerViewControlsStyle = showsControls ? .floating : .none
+        if nsView.controlsStyle != desiredStyle {
+            nsView.controlsStyle = desiredStyle
+        }
+        nsView.showsFullScreenToggleButton = showsControls
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Void) {
+        nsView.player?.pause()
+        nsView.player = nil
     }
 }
 
