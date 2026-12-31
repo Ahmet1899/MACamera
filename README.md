@@ -1,4 +1,4 @@
-## What's New
+## What's New on 1.1
 
 ### Liquid Glass Support (macOS 26 Tahoe+)
 - Automatically adopts native **Liquid Glass** styling on macOS 26 (Tahoe) and later while preserving the classic dark camera interface on earlier macOS versions.
