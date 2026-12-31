@@ -34,6 +34,99 @@ private extension Color {
     static let iosRed = Color(red: 1.0, green: 0.23, blue: 0.19)
 }
 
+// MARK: - Adaptive Liquid Glass (macOS 26 Tahoe+)
+
+private var usesLiquidGlass: Bool {
+    if #available(macOS 26.0, *) { return true }
+    return false
+}
+
+enum AdaptiveGlassShape {
+    case capsule
+    case circle
+    case roundedRect(CGFloat)
+}
+
+struct AdaptiveGlassContainer<Content: View>: View {
+    let spacing: CGFloat?
+    @ViewBuilder let content: () -> Content
+
+    init(spacing: CGFloat? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            if let spacing {
+                GlassEffectContainer(spacing: spacing, content: content)
+            } else {
+                GlassEffectContainer(content: content)
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func adaptiveGlass(
+        shape: AdaptiveGlassShape = .capsule,
+        tint: Color? = nil,
+        interactive: Bool = false,
+        clear: Bool = false,
+        fallbackFill: Color = Color.white.opacity(0.12),
+        fallbackStroke: Color = .clear,
+        fallbackStrokeWidth: CGFloat = 1
+    ) -> some View {
+        if #available(macOS 26.0, *) {
+            let base: Glass = clear ? .clear : .regular
+            let tinted: Glass = tint.map { base.tint($0) } ?? base
+            let glass: Glass = interactive ? tinted.interactive() : tinted
+            switch shape {
+            case .capsule:
+                self.glassEffect(glass, in: Capsule())
+            case .circle:
+                self.glassEffect(glass, in: Circle())
+            case .roundedRect(let radius):
+                self.glassEffect(glass, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            }
+        } else {
+            switch shape {
+            case .capsule:
+                self
+                    .background(fallbackFill, in: Capsule())
+                    .overlay(Capsule().stroke(fallbackStroke, lineWidth: fallbackStrokeWidth))
+            case .circle:
+                self
+                    .background(fallbackFill, in: Circle())
+                    .overlay(Circle().stroke(fallbackStroke, lineWidth: fallbackStrokeWidth))
+            case .roundedRect(let radius):
+                let rect = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                self
+                    .background(fallbackFill, in: rect)
+                    .overlay(rect.stroke(fallbackStroke, lineWidth: fallbackStrokeWidth))
+            }
+        }
+    }
+
+    @ViewBuilder
+    func adaptiveProminentButtonStyle(tint: Color = .iosYellow) -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .buttonStyle(.glassProminent)
+                .tint(tint)
+                .foregroundStyle(.black)
+        } else {
+            self
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+                .foregroundStyle(.black)
+        }
+    }
+}
+
 // MARK: - Localization
 
 nonisolated enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
@@ -312,7 +405,7 @@ nonisolated struct CapturedMediaItem: Identifiable, Equatable, Hashable, Sendabl
 
     var formattedDate: String {
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "tr_TR")
+        formatter.locale = Locale(identifier: AppLanguage.current.localeIdentifier)
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter.string(from: date)
@@ -368,11 +461,15 @@ final class PreviewNSView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        let rootLayer = CALayer()
+        rootLayer.backgroundColor = NSColor.black.cgColor
+        layer = rootLayer
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+
         imageLayer.contentsGravity = .resizeAspect
         imageLayer.backgroundColor = NSColor.black.cgColor
-        layer?.addSublayer(imageLayer)
+        imageLayer.frame = bounds
+        rootLayer.addSublayer(imageLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -385,6 +482,11 @@ final class PreviewNSView: NSView {
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
         CATransaction.commit()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        imageLayer.contentsScale = window?.backingScaleFactor ?? 2.0
     }
 }
 
@@ -775,15 +877,27 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var isConfigured = false
+    private var shouldBeRunning = false
+    private var lastCameraID: String?
+    private var lastMicID: String?
+    private var lastQuality: VideoQuality = .hd1080
+    private var lastFPS = 30
+    private var lastIncludeAudioInput = false
+    private var runtimeRetryCount = 0
+    private var lastRuntimeRetryTime: CFTimeInterval = 0
+    private var defaultObserverTokens: [NSObjectProtocol] = []
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
 
     private let stateLock = NSLock()
     private var settings = ProcessingSettings()
     private var latestRawFrame: CIImage?
+    private var pendingPreviewFrame: CGImage?
+    private var previewDrainScheduled = false
     private var lastThumbnailTime: CFTimeInterval = 0
     private var shouldPublishFilterThumbs = false
     private var targetFPS = 30
     private var isRecordingFlag = false
-    private var pendingPhotoContext: (format: PhotoFormat, quality: Double, url: URL)?
+    private var pendingPhotoContexts: [Int64: (format: PhotoFormat, quality: Double, url: URL)] = [:]
 
     private var assetWriter: AVAssetWriter?
     private var writerVideoInput: AVAssetWriterInput?
@@ -811,6 +925,82 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
     var onRecordingDuration: (@Sendable (TimeInterval) -> Void)?
     var onRecordingFinished: (@Sendable (Result<URL, Error>) -> Void)?
     var onPhotoFinished: (@Sendable (Result<URL, Error>) -> Void)?
+    var onSessionError: (@Sendable (String) -> Void)?
+    var onWarning: (@Sendable (String) -> Void)?
+
+    override init() {
+        super.init()
+        startSessionObservers()
+    }
+
+    deinit {
+        for token in defaultObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in workspaceObserverTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+    }
+
+    private func startSessionObservers() {
+        let errorToken = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let nsError = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let message = nsError?.localizedDescription ?? "Bilinmeyen kamera oturumu hatası."
+            self?.handleRuntimeError(message: message)
+        }
+        defaultObserverTokens.append(errorToken)
+
+        let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.shouldBeRunning else { return }
+                if !self.session.isRunning || self.videoInput == nil {
+                    self.performRestart(
+                        cameraID: self.lastCameraID,
+                        micID: self.lastMicID,
+                        quality: self.lastQuality,
+                        fps: self.lastFPS,
+                        includeAudioInput: self.lastIncludeAudioInput,
+                        fallbackToSafeFormat: false
+                    )
+                }
+            }
+        }
+        workspaceObserverTokens.append(wakeToken)
+    }
+
+    private func handleRuntimeError(message: String) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.shouldBeRunning else { return }
+            let now = CACurrentMediaTime()
+            if (now - self.lastRuntimeRetryTime) > 10.0 {
+                self.runtimeRetryCount = 0
+            }
+            self.lastRuntimeRetryTime = now
+            if self.runtimeRetryCount < 2 {
+                self.runtimeRetryCount += 1
+                self.performRestart(
+                    cameraID: self.lastCameraID,
+                    micID: self.lastMicID,
+                    quality: self.lastQuality,
+                    fps: self.lastFPS,
+                    includeAudioInput: self.lastIncludeAudioInput,
+                    fallbackToSafeFormat: self.runtimeRetryCount >= 2
+                )
+            } else {
+                self.stopRecordingIfNeeded()
+                self.onSessionError?("Kamera oturumu hatası: \(message)")
+            }
+        }
+    }
 
     func updateSettings(_ newSettings: ProcessingSettings) {
         stateLock.lock()
@@ -828,30 +1018,118 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
     func start(cameraID: String?, micID: String?, quality: VideoQuality, fps: Int, includeAudioInput: Bool) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.stateLock.lock()
-            self.targetFPS = fps
-            self.stateLock.unlock()
-            self.frameStepDuration = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
+            self.shouldBeRunning = true
+            self.lastCameraID = cameraID
+            self.lastMicID = micID
+            self.lastQuality = quality
+            self.lastFPS = fps
+            self.lastIncludeAudioInput = includeAudioInput
+            self.setTargetFPS(fps)
 
-            if !self.isConfigured {
-                self.configureSession(
+            if !self.isConfigured || self.videoInput == nil {
+                guard self.configureSession(
                     cameraID: cameraID,
                     micID: micID,
                     quality: quality,
                     fps: fps,
-                    includeAudioInput: includeAudioInput
-                )
+                    includeAudioInput: includeAudioInput,
+                    fallbackToSafeFormat: false
+                ) else {
+                    return
+                }
             }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+            self.ensureVideoConnectionEnabled()
         }
+    }
+
+    func startIfNeeded(cameraID: String?, micID: String?, quality: VideoQuality, fps: Int, includeAudioInput: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.shouldBeRunning else { return }
+            if !self.isConfigured || self.videoInput == nil || !self.session.isRunning {
+                self.performRestart(
+                    cameraID: cameraID ?? self.lastCameraID,
+                    micID: micID ?? self.lastMicID,
+                    quality: quality,
+                    fps: fps,
+                    includeAudioInput: includeAudioInput,
+                    fallbackToSafeFormat: false
+                )
+            }
+        }
+    }
+
+    func restart(cameraID: String?, micID: String?, quality: VideoQuality, fps: Int, includeAudioInput: Bool, fallbackToSafeFormat: Bool = false) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.shouldBeRunning = true
+            self.performRestart(
+                cameraID: cameraID,
+                micID: micID,
+                quality: quality,
+                fps: fps,
+                includeAudioInput: includeAudioInput,
+                fallbackToSafeFormat: fallbackToSafeFormat
+            )
+        }
+    }
+
+    private func performRestart(cameraID: String?, micID: String?, quality: VideoQuality, fps: Int, includeAudioInput: Bool, fallbackToSafeFormat: Bool) {
+        lastCameraID = cameraID
+        lastMicID = micID
+        lastQuality = quality
+        lastFPS = fps
+        lastIncludeAudioInput = includeAudioInput
+        setTargetFPS(fallbackToSafeFormat ? 30 : fps)
+
+        if session.isRunning {
+            session.stopRunning()
+        }
+
+        session.beginConfiguration()
+        for input in session.inputs {
+            session.removeInput(input)
+        }
+        for output in session.outputs {
+            session.removeOutput(output)
+        }
+        videoInput = nil
+        audioInput = nil
+        isConfigured = false
+        session.commitConfiguration()
+
+        writerQueue.async { [weak self] in
+            self?.cachedAudioFormat = nil
+        }
+
+        guard configureSession(
+            cameraID: cameraID,
+            micID: micID,
+            quality: quality,
+            fps: fps,
+            includeAudioInput: includeAudioInput,
+            fallbackToSafeFormat: fallbackToSafeFormat
+        ) else {
+            return
+        }
+
+        if !session.isRunning {
+            session.startRunning()
+        }
+        ensureVideoConnectionEnabled()
     }
 
     func stop() {
         stopRecordingIfNeeded()
+        stateLock.lock()
+        pendingPreviewFrame = nil
+        latestRawFrame = nil
+        stateLock.unlock()
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.shouldBeRunning = false
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -860,77 +1138,151 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
 
     func ensureAudioInput(micID: String?) {
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured, self.audioInput == nil else { return }
-            let targetMic = micID.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.default(for: .audio)
-            guard let mic = targetMic,
-                  let input = try? AVCaptureDeviceInput(device: mic),
-                  self.session.canAddInput(input) else {
-                return
-            }
+            guard let self else { return }
+            self.lastMicID = micID
+            self.lastIncludeAudioInput = true
+            guard self.isConfigured, self.audioInput == nil else { return }
+            guard let mic = self.resolveAudioDevice(preferredID: micID) else { return }
+            guard let input = try? AVCaptureDeviceInput(device: mic) else { return }
+
             self.session.beginConfiguration()
-            self.session.addInput(input)
-            self.audioInput = input
+            self.ensureAudioOutputAdded()
+            if self.session.canAddInput(input) {
+                self.session.addInput(input)
+                self.audioInput = input
+            }
             self.session.commitConfiguration()
         }
     }
 
     func switchCamera(to id: String, fps: Int) {
         sessionQueue.async { [weak self] in
-            guard let self, let device = AVCaptureDevice(uniqueID: id) else { return }
-            if self.videoInput?.device.uniqueID == id { return }
-            self.session.beginConfiguration()
-            if let current = self.videoInput {
-                self.session.removeInput(current)
-                self.videoInput = nil
+            guard let self else { return }
+            self.lastCameraID = id
+            self.lastFPS = fps
+            self.setTargetFPS(fps)
+
+            if !self.isConfigured || self.videoInput == nil {
+                self.performRestart(
+                    cameraID: id,
+                    micID: self.lastMicID,
+                    quality: self.lastQuality,
+                    fps: fps,
+                    includeAudioInput: self.lastIncludeAudioInput,
+                    fallbackToSafeFormat: false
+                )
+                return
             }
-            if let newInput = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(newInput) {
+
+            if self.videoInput?.device.uniqueID == id {
+                if !self.session.isRunning && self.shouldBeRunning {
+                    self.session.startRunning()
+                }
+                self.ensureVideoConnectionEnabled()
+                return
+            }
+
+            guard let device = AVCaptureDevice(uniqueID: id) else {
+                self.onWarning?("Seçilen kamera bulunamadı.")
+                return
+            }
+
+            let newInput: AVCaptureDeviceInput
+            do {
+                newInput = try AVCaptureDeviceInput(device: device)
+            } catch {
+                self.onWarning?("Kamera açılamadı: \(error.localizedDescription)")
+                return
+            }
+
+            let previousInput = self.videoInput
+            self.session.beginConfiguration()
+            if let previousInput {
+                self.session.removeInput(previousInput)
+            }
+            if self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
                 self.videoInput = newInput
-                self.applyFPS(fps, to: device)
+                self.applyBestPreset(for: self.lastQuality)
+            } else {
+                if let previousInput, self.session.canAddInput(previousInput) {
+                    self.session.addInput(previousInput)
+                }
+                self.session.commitConfiguration()
+                self.onWarning?("Seçilen kamera bu oturuma eklenemedi.")
+                return
             }
             self.session.commitConfiguration()
+
+            self.ensureVideoConnectionEnabled()
+            self.applyFPS(fps, to: device)
+            if self.shouldBeRunning && !self.session.isRunning {
+                self.session.startRunning()
+            }
         }
     }
 
     func switchMicrophone(to id: String?) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.session.beginConfiguration()
-            if let current = self.audioInput {
+            self.lastMicID = id
+            self.lastIncludeAudioInput = (id != nil)
+            guard self.isConfigured else { return }
+
+            if id == nil {
+                guard let current = self.audioInput else { return }
+                self.session.beginConfiguration()
                 self.session.removeInput(current)
                 self.audioInput = nil
+                self.session.commitConfiguration()
+                self.writerQueue.async { [weak self] in
+                    self?.cachedAudioFormat = nil
+                }
+                return
             }
+
+            if self.audioInput?.device.uniqueID == id { return }
+            guard let device = id.flatMap({ AVCaptureDevice(uniqueID: $0) }),
+                  let newInput = try? AVCaptureDeviceInput(device: device) else {
+                self.onWarning?("Seçilen mikrofon açılamadı.")
+                return
+            }
+
+            let previousInput = self.audioInput
+            self.session.beginConfiguration()
+            self.ensureAudioOutputAdded()
+            if let previousInput {
+                self.session.removeInput(previousInput)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.audioInput = newInput
+            } else if let previousInput, self.session.canAddInput(previousInput) {
+                self.session.addInput(previousInput)
+            }
+            self.session.commitConfiguration()
             self.writerQueue.async { [weak self] in
                 self?.cachedAudioFormat = nil
             }
-            if let id, let device = AVCaptureDevice(uniqueID: id),
-               let newInput = try? AVCaptureDeviceInput(device: device),
-               self.session.canAddInput(newInput) {
-                self.session.addInput(newInput)
-                self.audioInput = newInput
-            }
-            self.session.commitConfiguration()
         }
     }
 
     func updateVideoQuality(_ quality: VideoQuality, fps: Int) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.stateLock.lock()
-            self.targetFPS = fps
-            self.stateLock.unlock()
-            self.frameStepDuration = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
+            self.lastQuality = quality
+            self.lastFPS = fps
+            self.setTargetFPS(fps)
+            guard self.isConfigured, self.videoInput != nil else { return }
 
             self.session.beginConfiguration()
-            if self.session.canSetSessionPreset(quality.preset) {
-                self.session.sessionPreset = quality.preset
-            } else if self.session.canSetSessionPreset(.high) {
-                self.session.sessionPreset = .high
-            }
+            self.applyBestPreset(for: quality)
+            self.session.commitConfiguration()
+            self.ensureVideoConnectionEnabled()
+
             if let device = self.videoInput?.device {
                 self.applyFPS(fps, to: device)
             }
-            self.session.commitConfiguration()
         }
     }
 
@@ -944,10 +1296,11 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             sessionQueue.async { [weak self] in
                 guard let self else { return }
                 if let connection = self.photoOutput.connection(with: .video), connection.isEnabled, connection.isActive {
+                    let photoSettings = AVCapturePhotoSettings()
                     self.stateLock.lock()
-                    self.pendingPhotoContext = (format, quality, url)
+                    self.pendingPhotoContexts[photoSettings.uniqueID] = (format, quality, url)
                     self.stateLock.unlock()
-                    self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+                    self.photoOutput.capturePhoto(with: photoSettings, delegate: self)
                 } else if let frame = fallbackBox?.value {
                     self.saveCIImageAsPhoto(frame, settings: currentSettings, format: format, quality: quality, url: url)
                 } else {
@@ -1058,6 +1411,13 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
         }
     }
 
+    private func setTargetFPS(_ fps: Int) {
+        stateLock.lock()
+        targetFPS = fps
+        stateLock.unlock()
+        frameStepDuration = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
+    }
+
     private func setRecordingFlag(_ value: Bool) {
         stateLock.lock()
         isRecordingFlag = value
@@ -1103,61 +1463,128 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
         discoverAudioDevices().map { MediaDeviceInfo(id: $0.uniqueID, name: $0.localizedName) }
     }
 
+    private func resolveVideoDevice(preferredID: String?) -> AVCaptureDevice? {
+        if let id = preferredID, let device = AVCaptureDevice(uniqueID: id), device.isConnected, !device.isSuspended {
+            return device
+        }
+        if let def = AVCaptureDevice.default(for: .video), def.isConnected, !def.isSuspended {
+            return def
+        }
+        let discovered = Self.discoverVideoDevices()
+        return discovered.first(where: { $0.isConnected && !$0.isSuspended }) ?? discovered.first
+    }
+
+    private func resolveAudioDevice(preferredID: String?) -> AVCaptureDevice? {
+        if let id = preferredID, let device = AVCaptureDevice(uniqueID: id), device.isConnected, !device.isSuspended {
+            return device
+        }
+        if let def = AVCaptureDevice.default(for: .audio), def.isConnected, !def.isSuspended {
+            return def
+        }
+        let discovered = Self.discoverAudioDevices()
+        return discovered.first(where: { $0.isConnected && !$0.isSuspended }) ?? discovered.first
+    }
+
     // MARK: Private Session Setup
 
-    private func configureSession(cameraID: String?, micID: String?, quality: VideoQuality, fps: Int, includeAudioInput: Bool) {
+    @discardableResult
+    private func configureSession(
+        cameraID: String?,
+        micID: String?,
+        quality: VideoQuality,
+        fps: Int,
+        includeAudioInput: Bool,
+        fallbackToSafeFormat: Bool
+    ) -> Bool {
+        guard let camera = resolveVideoDevice(preferredID: cameraID) else {
+            isConfigured = false
+            onSessionError?("Kullanılabilir kamera bulunamadı. Bir kamera bağlayıp tekrar dene.")
+            return false
+        }
+
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: camera)
+        } catch {
+            isConfigured = false
+            onSessionError?("Kamera başlatılamadı: \(error.localizedDescription)")
+            return false
+        }
+
         session.beginConfiguration()
 
-        if session.canSetSessionPreset(quality.preset) {
-            session.sessionPreset = quality.preset
-        } else if session.canSetSessionPreset(.high) {
-            session.sessionPreset = .high
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            isConfigured = false
+            onSessionError?("Kamera girişi oturuma eklenemedi.")
+            return false
         }
+        session.addInput(input)
+        videoInput = input
 
-        // DiscoverySession yerine doğrudan default veya uniqueID ile anında aç
-        let selectedCamera = cameraID.flatMap { AVCaptureDevice(uniqueID: $0) }
-            ?? AVCaptureDevice.default(for: .video)
-            ?? Self.discoverVideoDevices().first
-
-        if let camera = selectedCamera,
-           let input = try? AVCaptureDeviceInput(device: camera),
-           session.canAddInput(input) {
-            session.addInput(input)
-            videoInput = input
-            applyFPS(fps, to: camera)
-        }
+        applyBestPreset(for: fallbackToSafeFormat ? .hd720 : quality)
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ]
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
-        if session.canAddOutput(videoOutput) {
+        if !session.outputs.contains(videoOutput) {
+            guard session.canAddOutput(videoOutput) else {
+                session.commitConfiguration()
+                isConfigured = false
+                onSessionError?("Video çıkışı oturuma eklenemedi.")
+                return false
+            }
             session.addOutput(videoOutput)
         }
 
-        audioOutput.setSampleBufferDelegate(self, queue: audioQueue)
-        if session.canAddOutput(audioOutput) {
-            session.addOutput(audioOutput)
-        }
-
         if includeAudioInput {
-            let selectedMic = micID.flatMap { AVCaptureDevice(uniqueID: $0) }
-                ?? AVCaptureDevice.default(for: .audio)
-            if let mic = selectedMic,
-               let input = try? AVCaptureDeviceInput(device: mic),
-               session.canAddInput(input) {
-                session.addInput(input)
-                audioInput = input
+            ensureAudioOutputAdded()
+            if let mic = resolveAudioDevice(preferredID: micID),
+               let micInput = try? AVCaptureDeviceInput(device: mic),
+               session.canAddInput(micInput) {
+                session.addInput(micInput)
+                audioInput = micInput
             }
         }
 
-        if session.canAddOutput(photoOutput) {
+        if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
         }
 
         session.commitConfiguration()
+        ensureVideoConnectionEnabled()
+
+        if !fallbackToSafeFormat {
+            applyFPS(fps, to: camera)
+        }
+
         isConfigured = true
+        return true
+    }
+
+    private func ensureAudioOutputAdded() {
+        audioOutput.setSampleBufferDelegate(self, queue: audioQueue)
+        if !session.outputs.contains(audioOutput), session.canAddOutput(audioOutput) {
+            session.addOutput(audioOutput)
+        }
+    }
+
+    private func ensureVideoConnectionEnabled() {
+        if let connection = videoOutput.connection(with: .video), !connection.isEnabled {
+            connection.isEnabled = true
+        }
+    }
+
+    private func applyBestPreset(for quality: VideoQuality) {
+        let candidates: [AVCaptureSession.Preset] = [quality.preset, .high, .hd1280x720, .medium]
+        for preset in candidates {
+            if session.canSetSessionPreset(preset) {
+                session.sessionPreset = preset
+                return
+            }
+        }
     }
 
     private func applyFPS(_ fps: Int, to device: AVCaptureDevice) {
@@ -1168,6 +1595,9 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             return
         }
         let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        if device.activeVideoMinFrameDuration == duration && device.activeVideoMaxFrameDuration == duration {
+            return
+        }
         do {
             try device.lockForConfiguration()
             device.activeVideoMinFrameDuration = duration
@@ -1175,6 +1605,31 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             device.unlockForConfiguration()
         } catch {
             // Cihaz bu FPS değerini kabul etmezse varsayılanla devam et
+        }
+    }
+
+    private func emitPreviewFrame(_ cgImage: CGImage) {
+        guard let callback = onPreviewFrame else { return }
+        stateLock.lock()
+        pendingPreviewFrame = cgImage
+        let shouldSchedule = !previewDrainScheduled
+        if shouldSchedule {
+            previewDrainScheduled = true
+        }
+        stateLock.unlock()
+
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let latest = self.pendingPreviewFrame
+                self.pendingPreviewFrame = nil
+                self.previewDrainScheduled = false
+                self.stateLock.unlock()
+                if let latest {
+                    callback(latest)
+                }
+            }
         }
     }
 
@@ -1192,6 +1647,7 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard rawImage.extent.width >= 1, rawImage.extent.height >= 1, !rawImage.extent.isInfinite else { return }
 
         stateLock.lock()
         latestRawFrame = rawImage
@@ -1204,7 +1660,7 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
         let ctx = getCIContext()
         let previewCI = ImageProcessor.process(rawImage, settings: currentSettings, forCapture: false)
         if let cgImage = ctx.createCGImage(previewCI, from: previewCI.extent, format: .BGRA8, colorSpace: ImageProcessor.colorSpace) {
-            onPreviewFrame?(cgImage)
+            emitPreviewFrame(cgImage)
         }
 
         let now = CACurrentMediaTime()
@@ -1215,7 +1671,6 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             generateFilterThumbnails(from: rawImage, settings: currentSettings, context: ctx)
         }
 
-        // Kayıt aktifken CVPixelBuffer geri dönüştürülmeden senkron render et
         if shouldRecordFrame {
             let captureCI = currentSettings.mirrorCapturedOutput == currentSettings.isMirrored
                 ? previewCI
@@ -1289,10 +1744,9 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         stateLock.lock()
-        let ctx = pendingPhotoContext
+        let ctx = pendingPhotoContexts.removeValue(forKey: photo.resolvedSettings.uniqueID)
         let currentSettings = settings
         let fallbackBox = latestRawFrame.map { SendableBox(value: $0) }
-        pendingPhotoContext = nil
         stateLock.unlock()
 
         guard let ctx else { return }
@@ -1319,6 +1773,10 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
     }
 
     private func saveCIImageAsPhoto(_ rawImage: CIImage, settings: ProcessingSettings, format: PhotoFormat, quality: Double, url: URL) {
+        guard rawImage.extent.width >= 1, rawImage.extent.height >= 1, !rawImage.extent.isInfinite else {
+            onPhotoFinished?(.failure(NSError(domain: "MACamera", code: -5, userInfo: [NSLocalizedDescriptionKey: "Geçersiz görüntü boyutu."])))
+            return
+        }
         let processed = ImageProcessor.process(rawImage, settings: settings, forCapture: true)
         guard let data = ImageProcessor.encode(processed, context: getCIContext(), format: format, jpegQuality: quality) else {
             onPhotoFinished?(.failure(NSError(domain: "MACamera", code: -5, userInfo: [NSLocalizedDescriptionKey: "Fotoğraf işlenemedi."])))
@@ -1445,7 +1903,6 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             settings[AVChannelLayoutKey] = Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
         }
 
-        // Bluetooth / AirPods gibi düşük sample rate mikrofonlarda yüksek bitrate AAC hatası önlenir
         if sampleRate >= 44_100 {
             settings[AVEncoderBitRateKey] = channelCount >= 2 ? 128_000 : 64_000
         }
@@ -1502,7 +1959,6 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable,
             }
             writer.add(vInput)
 
-            // Ses: .mov uyumlu AAC olarak kodla (outputSettings: nil macOS'ta -11800 / 0 bayt hatası veriyor)
             if writerIncludeAudio, let audioFormat = cachedAudioFormat {
                 let primaryAudioSettings = makeAudioOutputSettings(from: audioFormat)
                 if writer.canApply(outputSettings: primaryAudioSettings, forMediaType: .audio) {
@@ -1603,9 +2059,12 @@ final class CameraViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var countdownTask: Task<Void, Never>?
     private var statusClearTask: Task<Void, Never>?
+    private var frameWatchdogTask: Task<Void, Never>?
+    private var autoRetryUsed = false
+    private var isRequestingVideoPermission = false
     private var hasSecurityScope = false
     private var hasStarted = false
-    
+
     @Published var appLanguage: AppLanguage {
         didSet {
             AppLanguage.current = appLanguage
@@ -1616,6 +2075,7 @@ final class CameraViewModel: ObservableObject {
     @Published var cameraAuthorized = false
     @Published var permissionDenied = false
     @Published var hasFirstFrame = false
+    @Published var cameraError: String?
     @Published var statusMessage: String?
 
     @Published var mode: CaptureMode = .photo
@@ -1697,7 +2157,12 @@ final class CameraViewModel: ObservableObject {
         }
     }
     @Published var recordAudio: Bool {
-        didSet { savePref("recordAudio", recordAudio) }
+        didSet {
+            savePref("recordAudio", recordAudio)
+            if recordAudio {
+                handleRecordAudioEnabled()
+            }
+        }
     }
     @Published var soundEnabled: Bool {
         didSet { savePref("soundEnabled", soundEnabled) }
@@ -1716,7 +2181,7 @@ final class CameraViewModel: ObservableObject {
         let initialLang = AppLanguage(rawValue: defaults.string(forKey: "macamera.appLanguage") ?? "") ?? .system
         appLanguage = initialLang
         AppLanguage.current = initialLang
-        
+
         isMirrored = defaults.object(forKey: "macamera.isMirrored") as? Bool ?? true
         mirrorCapturedOutput = defaults.object(forKey: "macamera.mirrorCapturedOutput") as? Bool ?? true
         flipVertical = defaults.bool(forKey: "macamera.flipVertical")
@@ -1749,7 +2214,6 @@ final class CameraViewModel: ObservableObject {
         wireEngineCallbacks()
         observeDeviceChanges()
         pushSettings()
-        // Dosya/galeri taraması init() içinde ana thread'i bloke etmesin diye arka planda başlar
     }
 
     private func savePref(_ key: String, _ value: Any) {
@@ -1758,18 +2222,33 @@ final class CameraViewModel: ObservableObject {
 
     private func wireEngineCallbacks() {
         engine.onPreviewFrame = { [weak self] cgImage in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.previewSurface.display(cgImage)
-                    if !self.hasFirstFrame {
-                        self.hasFirstFrame = true
-                    }
-                    let newSize = CGSize(width: cgImage.width, height: cgImage.height)
-                    if self.previewSize != newSize {
-                        self.previewSize = newSize
-                    }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.previewSurface.display(cgImage)
+                if !self.hasFirstFrame {
+                    self.hasFirstFrame = true
+                    self.cameraError = nil
+                    self.cancelFrameWatchdog()
                 }
+                let newSize = CGSize(width: cgImage.width, height: cgImage.height)
+                if self.previewSize != newSize {
+                    self.previewSize = newSize
+                }
+            }
+        }
+
+        engine.onSessionError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelFrameWatchdog()
+                self.hasFirstFrame = false
+                self.cameraError = message
+            }
+        }
+
+        engine.onWarning = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.showStatus(message)
             }
         }
 
@@ -1819,39 +2298,46 @@ final class CameraViewModel: ObservableObject {
     private func observeDeviceChanges() {
         NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.refreshDevicesAsync(autoSwitchIfNeeded: false) }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let needsRecovery = !self.hasFirstFrame
+                self.refreshDevicesAsync(autoSwitchIfNeeded: needsRecovery, restartIfNoFrame: needsRecovery)
+            }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.refreshDevicesAsync(autoSwitchIfNeeded: true) }
+            .sink { [weak self] _ in
+                self?.refreshDevicesAsync(autoSwitchIfNeeded: true, restartIfNoFrame: true)
+            }
             .store(in: &cancellables)
     }
 
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-
-        // Galeri + cihaz listesi taraması kamerayı bekletmeden paralel arka planda çalışır
+        cameraError = nil
         refreshMediaLibraryAsync()
-        refreshDevicesAsync(autoSwitchIfNeeded: false)
 
         let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
         switch videoStatus {
         case .authorized:
             cameraAuthorized = true
             permissionDenied = false
+            refreshDevicesAsync(autoSwitchIfNeeded: false)
             startEngineImmediatelyThenCheckAudio()
         case .notDetermined:
+            guard !isRequestingVideoPermission else { return }
+            isRequestingVideoPermission = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.isRequestingVideoPermission = false
                     self.cameraAuthorized = granted
                     self.permissionDenied = !granted
-                    if granted {
-                        self.startEngineImmediatelyThenCheckAudio()
-                        self.refreshDevicesAsync(autoSwitchIfNeeded: false)
-                    }
+                    guard granted, self.hasStarted else { return }
+                    self.startEngineImmediatelyThenCheckAudio()
+                    self.refreshDevicesAsync(autoSwitchIfNeeded: false)
                 }
             }
         default:
@@ -1862,9 +2348,11 @@ final class CameraViewModel: ObservableObject {
 
     private func startEngineImmediatelyThenCheckAudio() {
         let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let audioReady = (audioStatus == .authorized)
+        let wantsAudio = recordAudio
+        let audioReady = wantsAudio && (audioStatus == .authorized)
 
-        // Kamerayı ses izni diyaloğunu bile beklemeden anında başlat
+        hasFirstFrame = false
+        cameraError = nil
         engine.start(
             cameraID: selectedCameraID,
             micID: selectedMicID,
@@ -1872,12 +2360,45 @@ final class CameraViewModel: ObservableObject {
             fps: targetFPS,
             includeAudioInput: audioReady
         )
+        startFrameWatchdog(resetRetry: true)
 
-        if audioStatus == .notDetermined {
+        if wantsAudio {
+            if audioStatus == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.hasStarted else { return }
+                        if granted {
+                            self.engine.ensureAudioInput(micID: self.selectedMicID)
+                            self.refreshDevicesAsync(autoSwitchIfNeeded: false)
+                        } else {
+                            self.recordAudio = false
+                            self.showStatus("Mikrofon izni kapalı — sessiz kayıt yapılacak.")
+                        }
+                    }
+                }
+            } else if audioStatus != .authorized {
+                recordAudio = false
+            }
+        }
+    }
+
+    private func handleRecordAudioEnabled() {
+        guard hasStarted, cameraAuthorized else { return }
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .authorized:
+            if selectedMicID == nil {
+                selectedMicID = availableMics.first?.id
+            }
+            engine.ensureAudioInput(micID: selectedMicID)
+        case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if granted {
+                        if self.selectedMicID == nil {
+                            self.selectedMicID = self.availableMics.first?.id
+                        }
                         self.engine.ensureAudioInput(micID: self.selectedMicID)
                         self.refreshDevicesAsync(autoSwitchIfNeeded: false)
                     } else {
@@ -1886,17 +2407,68 @@ final class CameraViewModel: ObservableObject {
                     }
                 }
             }
-        } else if !audioReady {
+        default:
             recordAudio = false
+            showStatus("Mikrofon izni kapalı — Sistem Ayarları'ndan açabilirsin.")
         }
     }
 
     func stop() {
+        hasStarted = false
+        hasFirstFrame = false
         cancelCountdown()
+        cancelFrameWatchdog()
         engine.stop()
     }
 
-    func refreshDevicesAsync(autoSwitchIfNeeded: Bool) {
+    func retryCamera() {
+        guard cameraAuthorized, !permissionDenied else { return }
+        cameraError = nil
+        hasFirstFrame = false
+        let audioReady = recordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        engine.restart(
+            cameraID: selectedCameraID,
+            micID: selectedMicID,
+            quality: videoQuality,
+            fps: targetFPS,
+            includeAudioInput: audioReady,
+            fallbackToSafeFormat: false
+        )
+        startFrameWatchdog(resetRetry: true)
+    }
+
+    private func startFrameWatchdog(resetRetry: Bool) {
+        frameWatchdogTask?.cancel()
+        if resetRetry { autoRetryUsed = false }
+        frameWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.5))
+            guard !Task.isCancelled, let self else { return }
+            guard self.hasStarted, self.cameraAuthorized, !self.permissionDenied, !self.hasFirstFrame else { return }
+            if !self.autoRetryUsed {
+                self.autoRetryUsed = true
+                self.showStatus("Kamera yeniden başlatılıyor…")
+                let audioReady = self.recordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                self.engine.restart(
+                    cameraID: self.selectedCameraID,
+                    micID: self.selectedMicID,
+                    quality: self.videoQuality,
+                    fps: self.targetFPS,
+                    includeAudioInput: audioReady,
+                    fallbackToSafeFormat: true
+                )
+                self.startFrameWatchdog(resetRetry: false)
+            } else if self.cameraError == nil {
+                self.cameraError = "Kameradan görüntü alınamadı. Başka bir uygulama kamerayı kullanıyor olabilir veya bağlantı kopmuş olabilir."
+            }
+        }
+    }
+
+    private func cancelFrameWatchdog() {
+        frameWatchdogTask?.cancel()
+        frameWatchdogTask = nil
+    }
+
+    func refreshDevicesAsync(autoSwitchIfNeeded: Bool, restartIfNoFrame: Bool = false) {
         Task.detached(priority: .userInitiated) {
             let cams = CaptureEngine.videoDeviceInfos()
             let mics = CaptureEngine.audioDeviceInfos()
@@ -1908,13 +2480,32 @@ final class CameraViewModel: ObservableObject {
                 self.availableCameras = cams
                 self.availableMics = mics
 
-                if self.selectedCameraID == nil || !cams.contains(where: { $0.id == self.selectedCameraID }) {
+                if cams.isEmpty {
+                    if self.cameraAuthorized && autoSwitchIfNeeded {
+                        self.cancelFrameWatchdog()
+                        self.hasFirstFrame = false
+                        self.cameraError = "Bağlı kamera bulunamadı. Bir kamera bağlayıp tekrar dene."
+                    }
+                } else if self.selectedCameraID == nil || !cams.contains(where: { $0.id == self.selectedCameraID }) {
                     let previous = self.selectedCameraID
                     let newCam = defaultCamID ?? cams.first?.id
                     self.selectedCameraID = newCam
                     if autoSwitchIfNeeded, previous != newCam, let newCam, self.cameraAuthorized {
+                        self.cameraError = nil
+                        self.startFrameWatchdog(resetRetry: true)
                         self.engine.switchCamera(to: newCam, fps: self.targetFPS)
                     }
+                } else if restartIfNoFrame, self.cameraAuthorized, !self.hasFirstFrame, let activeCam = self.selectedCameraID {
+                    self.cameraError = nil
+                    self.startFrameWatchdog(resetRetry: false)
+                    let audioReady = self.recordAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                    self.engine.startIfNeeded(
+                        cameraID: activeCam,
+                        micID: self.selectedMicID,
+                        quality: self.videoQuality,
+                        fps: self.targetFPS,
+                        includeAudioInput: audioReady
+                    )
                 }
 
                 if let micID = self.selectedMicID, !mics.contains(where: { $0.id == micID }) {
@@ -1930,14 +2521,23 @@ final class CameraViewModel: ObservableObject {
     }
 
     func selectCamera(_ id: String) {
+        if selectedCameraID == id && (!hasFirstFrame || cameraError != nil) {
+            retryCamera()
+            return
+        }
         selectedCameraID = id
+        cameraError = nil
+        hasFirstFrame = false
+        startFrameWatchdog(resetRetry: true)
         engine.switchCamera(to: id, fps: targetFPS)
     }
 
     func selectMic(_ id: String?) {
         selectedMicID = id
         recordAudio = (id != nil)
-        engine.switchMicrophone(to: id)
+        if id == nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            engine.switchMicrophone(to: id)
+        }
     }
 
     func toggleMirror() {
@@ -2270,121 +2870,159 @@ struct ZoomArcDial: View {
     private let arcRadius: CGFloat = 172
 
     var body: some View {
-        VStack(spacing: 4) {
-            // Sabit sarı zoom göstergesi (tıkla: kapat)
-            Button(action: onClose) {
-                Text(String(format: "%.1f×", zoom))
-                    .font(.system(size: 13.5, weight: .bold))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.iosYellow)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.76), in: Capsule())
-                    .overlay(Capsule().stroke(Color.iosYellow.opacity(0.55), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            // Yarım daire ince zoom cetveli
-            Canvas { context, size in
-                let cx = size.width / 2
-                let cy = arcRadius + 14
-                let outerRadius = arcRadius + 12
-
-                // Koyu yarı saydam yarım daire zemin
-                let domePath = Path { p in
-                    p.addArc(
-                        center: CGPoint(x: cx, y: cy),
-                        radius: outerRadius,
-                        startAngle: .degrees(-148),
-                        endAngle: .degrees(-32),
-                        clockwise: false
-                    )
-                    p.closeSubpath()
+        AdaptiveGlassContainer(spacing: 12) {
+            VStack(spacing: 6) {
+                Button(action: onClose) {
+                    Text(String(format: "%.1f×", zoom))
+                        .font(.system(size: 13.5, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.iosYellow)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .adaptiveGlass(
+                            shape: .capsule,
+                            interactive: true,
+                            clear: true,
+                            fallbackFill: .black.opacity(0.76),
+                            fallbackStroke: Color.iosYellow.opacity(0.55)
+                        )
                 }
-                context.fill(domePath, with: .color(.black.opacity(0.72)))
-                context.stroke(domePath, with: .color(.white.opacity(0.22)), lineWidth: 0.9)
+                .buttonStyle(.plain)
 
-                // Tikler ve sayı etiketleri (1.0× .. 4.0×, 0.1 adım)
-                for step in 0...30 {
-                    let value = minZoom + Double(step) * 0.1
-                    let deg = (value - zoom) * degreesPerUnit
-                    if abs(deg) > 54 { continue }
+                Canvas { context, size in
+                    let cx = size.width / 2
+                    let cy = arcRadius + 14
+                    let outerRadius = arcRadius + 12
 
-                    let alpha = min(1.0, max(0.0, (54.0 - abs(deg)) / 16.0))
-                    let rad = deg * .pi / 180.0
-                    let ux = CGFloat(sin(rad))
-                    let uy = CGFloat(-cos(rad))
+                    let domePath = Path { p in
+                        p.addArc(
+                            center: CGPoint(x: cx, y: cy),
+                            radius: outerRadius,
+                            startAngle: .degrees(-148),
+                            endAngle: .degrees(-32),
+                            clockwise: false
+                        )
+                        p.closeSubpath()
+                    }
+                    if !usesLiquidGlass {
+                        context.fill(domePath, with: .color(.black.opacity(0.72)))
+                        context.stroke(domePath, with: .color(.white.opacity(0.22)), lineWidth: 0.9)
+                    } else {
+                        context.fill(domePath, with: .color(.black.opacity(0.26)))
+                    }
 
-                    let isInteger = (step % 10 == 0)
-                    let isHalf = (step % 5 == 0)
-                    let tickLen: CGFloat = isInteger ? 15 : (isHalf ? 11 : 6)
-                    let lineWidth: CGFloat = isInteger ? 2.0 : (isHalf ? 1.4 : 0.9)
+                    for step in 0...30 {
+                        let value = minZoom + Double(step) * 0.1
+                        let deg = (value - zoom) * degreesPerUnit
+                        if abs(deg) > 54 { continue }
 
-                    let p1 = CGPoint(x: cx + arcRadius * ux, y: cy + arcRadius * uy)
-                    let p2 = CGPoint(x: cx + (arcRadius - tickLen) * ux, y: cy + (arcRadius - tickLen) * uy)
+                        let alpha = min(1.0, max(0.0, (54.0 - abs(deg)) / 16.0))
+                        let rad = deg * .pi / 180.0
+                        let ux = CGFloat(sin(rad))
+                        let uy = CGFloat(-cos(rad))
 
-                    var tick = Path()
-                    tick.move(to: p1)
-                    tick.addLine(to: p2)
+                        let isInteger = (step % 10 == 0)
+                        let isHalf = (step % 5 == 0)
+                        let tickLen: CGFloat = isInteger ? 15 : (isHalf ? 11 : 6)
+                        let lineWidth: CGFloat = isInteger ? 2.0 : (isHalf ? 1.4 : 0.9)
 
-                    let tickColor: Color = isInteger
-                        ? .white.opacity(0.96 * alpha)
-                        : .white.opacity((isHalf ? 0.72 : 0.42) * alpha)
-                    context.stroke(tick, with: .color(tickColor), lineWidth: lineWidth)
+                        let p1 = CGPoint(x: cx + arcRadius * ux, y: cy + arcRadius * uy)
+                        let p2 = CGPoint(x: cx + (arcRadius - tickLen) * ux, y: cy + (arcRadius - tickLen) * uy)
 
-                    if isInteger {
-                        let labelRadius = arcRadius - 29
-                        let lp = CGPoint(x: cx + labelRadius * ux, y: cy + labelRadius * uy)
-                        let isNear = abs(value - zoom) < 0.12
-                        context.drawLayer { layer in
-                            layer.translateBy(x: lp.x, y: lp.y)
-                            layer.rotate(by: .degrees(deg))
-                            layer.opacity = alpha
-                            let text = Text("\(Int(value.rounded()))×")
-                                .font(.system(size: 11, weight: isNear ? .bold : .medium))
-                                .foregroundColor(isNear ? Color.iosYellow : .white)
-                            layer.draw(text, at: .zero)
+                        var tick = Path()
+                        tick.move(to: p1)
+                        tick.addLine(to: p2)
+
+                        let tickColor: Color = isInteger
+                            ? .white.opacity(0.96 * alpha)
+                            : .white.opacity((isHalf ? 0.72 : 0.42) * alpha)
+                        context.stroke(tick, with: .color(tickColor), lineWidth: lineWidth)
+
+                        if isInteger {
+                            let labelRadius = arcRadius - 29
+                            let lp = CGPoint(x: cx + labelRadius * ux, y: cy + labelRadius * uy)
+                            let isNear = abs(value - zoom) < 0.12
+                            context.drawLayer { layer in
+                                layer.translateBy(x: lp.x, y: lp.y)
+                                layer.rotate(by: .degrees(deg))
+                                layer.opacity = alpha
+                                let text = Text("\(Int(value.rounded()))×")
+                                    .font(.system(size: 11, weight: isNear ? .bold : .medium))
+                                    .foregroundColor(isNear ? Color.iosYellow : .white)
+                                layer.draw(text, at: .zero)
+                            }
                         }
                     }
-                }
 
-                // Sabit sarı merkez iğnesi
-                var needle = Path()
-                needle.move(to: CGPoint(x: cx, y: cy - arcRadius - 6))
-                needle.addLine(to: CGPoint(x: cx, y: cy - arcRadius + 19))
-                context.stroke(needle, with: .color(Color.iosYellow), lineWidth: 2.5)
-            }
-            .frame(width: 344, height: 102)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if dragBaseZoom == nil {
-                            dragBaseZoom = zoom
-                            onDragStart()
+                    var needle = Path()
+                    needle.move(to: CGPoint(x: cx, y: cy - arcRadius - 6))
+                    needle.addLine(to: CGPoint(x: cx, y: cy - arcRadius + 19))
+                    context.stroke(needle, with: .color(Color.iosYellow), lineWidth: 2.5)
+                }
+                .frame(width: 344, height: 102)
+                .modifier(ZoomDialGlassModifier(arcRadius: arcRadius))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if dragBaseZoom == nil {
+                                dragBaseZoom = zoom
+                                onDragStart()
+                            }
+                            let base = dragBaseZoom ?? zoom
+                            let delta = -Double(value.translation.width) / 105.0
+                            zoom = min(max(base + delta, minZoom), maxZoom)
                         }
-                        let base = dragBaseZoom ?? zoom
-                        // iOS hissi: sola kaydır = yakınlaştır, sağa kaydır = uzaklaştır
-                        let delta = -Double(value.translation.width) / 105.0
-                        zoom = min(max(base + delta, minZoom), maxZoom)
-                    }
-                    .onEnded { _ in
-                        dragBaseZoom = nil
-                        onDragEnd()
-                    }
-            )
+                        .onEnded { _ in
+                            dragBaseZoom = nil
+                            onDragEnd()
+                        }
+                )
+            }
         }
     }
 }
 
-// MARK: - Main View (iOS Camera Inspired)
+private struct ZoomArcDomeShape: Shape {
+    let arcRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let cx = rect.width / 2
+        let cy = arcRadius + 14
+        let outerRadius = arcRadius + 12
+        var p = Path()
+        p.addArc(
+            center: CGPoint(x: cx, y: cy),
+            radius: outerRadius,
+            startAngle: .degrees(-148),
+            endAngle: .degrees(-32),
+            clockwise: false
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct ZoomDialGlassModifier: ViewModifier {
+    let arcRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.clear, in: ZoomArcDomeShape(arcRadius: arcRadius))
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Main View (iOS Camera + Tahoe Liquid Glass)
 
 struct ContentView: View {
     @StateObject private var vm = CameraViewModel()
     @State private var pinchBaseZoom: Double = 1.0
     @State private var shutterPressed = false
+    @State private var recordingPulse = false
 
-    // Zoom Dial durumu
     @State private var showZoomDial = false
     @State private var zoomHoldStart: Double = 1.0
     @State private var zoomGestureActive = false
@@ -2406,7 +3044,6 @@ struct ContentView: View {
     var body: some View {
         let _ = vm.appLanguage
         ZStack {
-            // Güçlü dolgu ışığı aktifken tüm pencere kenarlarını parlak ışıkla doldur
             if vm.fillLightEnabled {
                 fillLightTint
                     .opacity(0.62 + 0.38 * vm.fillLightIntensity)
@@ -2416,29 +3053,10 @@ struct ContentView: View {
             }
 
             HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    iosTopBar
-                        .padding(.horizontal, 18)
-                        .frame(height: 52)
-                        .background(Color.black)
-
-                    if vm.showQuickDrawer {
-                        iosQuickDrawer
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-
-                    cameraViewfinder
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if vm.showFilters {
-                        iosFilterStrip
-                            .padding(.vertical, 8)
-                            .background(Color.black)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    iosBottomDeck
-                        .background(Color.black)
+                if usesLiquidGlass {
+                    tahoeCameraStage
+                } else {
+                    classicCameraStage
                 }
 
                 if vm.showInspector {
@@ -2450,7 +3068,6 @@ struct ContentView: View {
             .clipShape(RoundedRectangle(cornerRadius: vm.fillLightEnabled ? 18 : 0, style: .continuous))
             .overlay {
                 if vm.fillLightEnabled {
-                    // İç kenarda hafif yumuşak ışık sızıntısı (gerçek ring-light efekti)
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .strokeBorder(fillLightTint.opacity(0.55 * vm.fillLightIntensity), lineWidth: 10)
                         .blur(radius: 10)
@@ -2466,6 +3083,15 @@ struct ContentView: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: vm.showFilters)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: vm.showQuickDrawer)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: showZoomDial)
+        .onChange(of: vm.isRecording) { _, recording in
+            if recording {
+                withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                    recordingPulse = true
+                }
+            } else {
+                recordingPulse = false
+            }
+        }
         .onAppear { vm.start() }
         .onDisappear {
             zoomHoldTask?.cancel()
@@ -2478,118 +3104,214 @@ struct ContentView: View {
         .background(keyboardShortcutsLayer)
     }
 
-    // MARK: iOS Top Bar
+    // Tahoe: Kamera görüntüsü tam ekran, kontroller üstünde yüzen Liquid Glass
+    private var tahoeCameraStage: some View {
+        ZStack {
+            cameraViewfinder
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 8) {
+                iosTopBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+
+                if vm.showQuickDrawer {
+                    iosQuickDrawer
+                        .padding(.horizontal, 16)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                Spacer()
+
+                if vm.showFilters {
+                    iosFilterStrip
+                        .padding(.vertical, 8)
+                        .adaptiveGlass(shape: .roundedRect(20), clear: true)
+                        .padding(.horizontal, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                iosBottomDeck
+                    .padding(.bottom, 10)
+            }
+        }
+    }
+
+    // macOS 15 ve öncesi: klasik koyu şeritli düzen
+    private var classicCameraStage: some View {
+        VStack(spacing: 0) {
+            iosTopBar
+                .padding(.horizontal, 18)
+                .frame(height: 52)
+                .background(Color.black)
+
+            if vm.showQuickDrawer {
+                iosQuickDrawer
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            cameraViewfinder
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if vm.showFilters {
+                iosFilterStrip
+                    .padding(.vertical, 8)
+                    .background(Color.black)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            iosBottomDeck
+                .background(Color.black)
+        }
+    }
+
+    // MARK: iOS / Tahoe Top Bar
 
     private var iosTopBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Button {
-                    vm.fillLightEnabled.toggle()
-                } label: {
-                    Image(systemName: vm.fillLightEnabled ? "sun.max.circle.fill" : "sun.max.circle")
-                        .font(.system(size: 20))
-                        .foregroundStyle(vm.fillLightEnabled ? Color.iosYellow : .white.opacity(0.9))
-                }
-                .buttonStyle(.plain)
-                .help("Ekran Spot / Dolgu Işığı (⇧⌘L)")
+        AdaptiveGlassContainer(spacing: 10) {
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button {
+                        vm.fillLightEnabled.toggle()
+                    } label: {
+                        Image(systemName: vm.fillLightEnabled ? "sun.max.circle.fill" : "sun.max.circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(vm.fillLightEnabled ? Color.iosYellow : .white.opacity(0.92))
+                            .frame(width: 34, height: 34)
+                            .adaptiveGlass(
+                                shape: .circle,
+                                tint: vm.fillLightEnabled ? Color.iosYellow.opacity(0.28) : nil,
+                                interactive: true,
+                                clear: true,
+                                fallbackFill: .clear
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Ekran Spot / Dolgu Işığı (⇧⌘L)")
 
-                Menu {
-                    ForEach(vm.availableCameras) { cam in
-                        Button {
-                            vm.selectCamera(cam.id)
-                        } label: {
-                            HStack {
-                                Text(cam.name)
-                                if vm.selectedCameraID == cam.id {
-                                    Image(systemName: "checkmark")
+                    Menu {
+                        ForEach(vm.availableCameras) { cam in
+                            Button {
+                                vm.selectCamera(cam.id)
+                            } label: {
+                                HStack {
+                                    Text(cam.name)
+                                    if vm.selectedCameraID == cam.id {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
-                    }
-                    Divider()
-                    Button("Listeyi Yenile") {
-                        vm.refreshDevicesAsync(autoSwitchIfNeeded: false)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "video.fill")
-                            .font(.system(size: 11))
-                        Text(activeCameraName)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .lineLimit(1)
-                            .frame(maxWidth: 130)
-                    }
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.white.opacity(0.12), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(vm.isRecording)
-            }
-
-            Spacer()
-
-            if vm.isRecording {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(vm.isPaused ? Color.iosYellow : Color.white)
-                        .frame(width: 6, height: 6)
-                    Text(vm.isPaused ? "DURAKLATILDI" : vm.formattedDuration)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(vm.isPaused ? .black : .white)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(vm.isPaused ? Color.iosYellow : Color.iosRed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            } else {
-                Button {
-                    vm.showQuickDrawer.toggle()
-                } label: {
-                    Image(systemName: vm.showQuickDrawer ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 28, height: 28)
-                        .background(.white.opacity(0.14), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Hızlı Kontroller")
-            }
-
-            Spacer()
-
-            HStack(spacing: 10) {
-                Button {
-                    vm.cycleResolutionPreset()
-                } label: {
-                    Text("\(vm.videoQuality.shortBadge) • \(vm.targetFPS)")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
+                        Divider()
+                        Button("Listeyi Yenile") {
+                            vm.refreshDevicesAsync(autoSwitchIfNeeded: false)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "video.fill")
+                                .font(.system(size: 11))
+                            Text(activeCameraName)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: 140)
+                        }
                         .foregroundStyle(.white.opacity(0.95))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(.white.opacity(0.35), lineWidth: 1)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .adaptiveGlass(
+                            shape: .capsule,
+                            interactive: true,
+                            clear: true,
+                            fallbackFill: .white.opacity(0.12)
                         )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(vm.isRecording)
                 }
-                .buttonStyle(.plain)
-                .disabled(vm.isRecording)
-                .help("Çözünürlük ve FPS değiştir")
 
-                Button {
-                    vm.showInspector.toggle()
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(vm.showInspector ? Color.iosYellow : .white.opacity(0.9))
-                        .frame(width: 28, height: 28)
-                        .background(vm.showInspector ? .white.opacity(0.16) : .clear, in: Circle())
+                Spacer()
+
+                if vm.isRecording {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(vm.isPaused ? Color.black : Color.white)
+                            .frame(width: 7, height: 7)
+                            .opacity(vm.isPaused ? 1.0 : (recordingPulse ? 0.35 : 1.0))
+                        Text(vm.isPaused ? "DURAKLATILDI" : vm.formattedDuration)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(vm.isPaused ? .black : .white)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .adaptiveGlass(
+                        shape: .capsule,
+                        tint: vm.isPaused ? Color.iosYellow.opacity(0.85) : Color.iosRed.opacity(0.88),
+                        fallbackFill: vm.isPaused ? Color.iosYellow : Color.iosRed
+                    )
+                } else {
+                    Button {
+                        vm.showQuickDrawer.toggle()
+                    } label: {
+                        Image(systemName: vm.showQuickDrawer ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 32, height: 32)
+                            .adaptiveGlass(
+                                shape: .circle,
+                                tint: vm.showQuickDrawer ? Color.iosYellow.opacity(0.24) : nil,
+                                interactive: true,
+                                clear: true,
+                                fallbackFill: .white.opacity(0.14)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hızlı Kontroller")
                 }
-                .buttonStyle(.plain)
-                .help("Detaylı Ayarlar (⌘I)")
+
+                Spacer()
+
+                HStack(spacing: 10) {
+                    Button {
+                        vm.cycleResolutionPreset()
+                    } label: {
+                        Text("\(vm.videoQuality.shortBadge) • \(vm.targetFPS)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .adaptiveGlass(
+                                shape: .capsule,
+                                interactive: true,
+                                clear: true,
+                                fallbackFill: .clear,
+                                fallbackStroke: .white.opacity(0.35)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isRecording)
+                    .help("Çözünürlük ve FPS değiştir (Canlı: \(Int(vm.previewSize.width))×\(Int(vm.previewSize.height)))")
+
+                    Button {
+                        vm.showInspector.toggle()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(vm.showInspector ? Color.iosYellow : .white.opacity(0.92))
+                            .frame(width: 34, height: 34)
+                            .adaptiveGlass(
+                                shape: .circle,
+                                tint: vm.showInspector ? Color.iosYellow.opacity(0.26) : nil,
+                                interactive: true,
+                                clear: true,
+                                fallbackFill: vm.showInspector ? .white.opacity(0.16) : .clear
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Detaylı Ayarlar (⌘I)")
+                }
             }
         }
     }
@@ -2597,99 +3319,101 @@ struct ContentView: View {
     // MARK: iOS Quick Drawer
 
     private var iosQuickDrawer: some View {
-        HStack(spacing: 14) {
-            Menu {
-                Button {
-                    vm.selectMic(nil)
+        AdaptiveGlassContainer(spacing: 8) {
+            HStack(spacing: 10) {
+                Menu {
+                    Button {
+                        vm.selectMic(nil)
+                    } label: {
+                        HStack {
+                            Text("Sessiz")
+                            if vm.selectedMicID == nil || !vm.recordAudio { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(vm.availableMics) { mic in
+                        Button {
+                            vm.selectMic(mic.id)
+                        } label: {
+                            HStack {
+                                Text(mic.name)
+                                if vm.selectedMicID == mic.id && vm.recordAudio { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
                 } label: {
-                    HStack {
-                        Text("Sessiz")
-                        if vm.selectedMicID == nil || !vm.recordAudio { Image(systemName: "checkmark") }
-                    }
+                    quickPill(
+                        icon: (vm.recordAudio && vm.selectedMicID != nil) ? "mic.fill" : "mic.slash.fill",
+                        label: (vm.recordAudio && vm.selectedMicID != nil) ? "Ses Açık" : "Sessiz",
+                        active: vm.recordAudio && vm.selectedMicID != nil
+                    )
                 }
-                Divider()
-                ForEach(vm.availableMics) { mic in
-                    Button {
-                        vm.selectMic(mic.id)
-                    } label: {
-                        HStack {
-                            Text(mic.name)
-                            if vm.selectedMicID == mic.id && vm.recordAudio { Image(systemName: "checkmark") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(vm.isRecording)
+
+                Menu {
+                    ForEach(AspectRatioOption.allCases) { opt in
+                        Button {
+                            vm.aspectRatio = opt
+                        } label: {
+                            HStack {
+                                Text(opt.title)
+                                if vm.aspectRatio == opt { Image(systemName: "checkmark") }
+                            }
                         }
                     }
+                } label: {
+                    quickPill(icon: "aspectratio", label: vm.aspectRatio.title, active: vm.aspectRatio != .original)
                 }
-            } label: {
-                quickPill(
-                    icon: (vm.recordAudio && vm.selectedMicID != nil) ? "mic.fill" : "mic.slash.fill",
-                    label: (vm.recordAudio && vm.selectedMicID != nil) ? "Ses Açık" : "Sessiz",
-                    active: vm.recordAudio && vm.selectedMicID != nil
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(vm.isRecording)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(vm.isRecording)
 
-            Menu {
-                ForEach(AspectRatioOption.allCases) { opt in
-                    Button {
-                        vm.aspectRatio = opt
-                    } label: {
-                        HStack {
-                            Text(opt.title)
-                            if vm.aspectRatio == opt { Image(systemName: "checkmark") }
+                Button {
+                    vm.gridMode = vm.gridMode.next
+                    vm.showStatus("Izgara: \(vm.gridMode.title)")
+                } label: {
+                    quickPill(icon: "grid", label: vm.gridMode == .none ? "Izgara" : vm.gridMode.title, active: vm.gridMode != .none)
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    ForEach([0, 3, 5, 10], id: \.self) { sec in
+                        Button {
+                            vm.timerDuration = sec
+                        } label: {
+                            HStack {
+                                Text(sec == 0 ? "Kapalı" : "\(sec) saniye")
+                                if vm.timerDuration == sec { Image(systemName: "checkmark") }
+                            }
                         }
                     }
+                } label: {
+                    quickPill(icon: "timer", label: vm.timerDuration == 0 ? "Sayaç" : "\(vm.timerDuration)s", active: vm.timerDuration > 0)
                 }
-            } label: {
-                quickPill(icon: "aspectratio", label: vm.aspectRatio.title, active: vm.aspectRatio != .original)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(vm.isRecording)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
 
-            Button {
-                vm.gridMode = vm.gridMode.next
-                vm.showStatus("Izgara: \(vm.gridMode.title)")
-            } label: {
-                quickPill(icon: "grid", label: vm.gridMode == .none ? "Izgara" : vm.gridMode.title, active: vm.gridMode != .none)
-            }
-            .buttonStyle(.plain)
-
-            Menu {
-                ForEach([0, 3, 5, 10], id: \.self) { sec in
-                    Button {
-                        vm.timerDuration = sec
-                    } label: {
-                        HStack {
-                            Text(sec == 0 ? "Kapalı" : "\(sec) saniye")
-                            if vm.timerDuration == sec { Image(systemName: "checkmark") }
-                        }
-                    }
+                Button {
+                    vm.showFilters.toggle()
+                } label: {
+                    quickPill(icon: "camera.filters", label: vm.selectedFilter == .none ? "Filtre" : vm.selectedFilter.title, active: vm.showFilters || vm.selectedFilter != .none)
                 }
-            } label: {
-                quickPill(icon: "timer", label: vm.timerDuration == 0 ? "Sayaç" : "\(vm.timerDuration)s", active: vm.timerDuration > 0)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+                .buttonStyle(.plain)
 
-            Button {
-                vm.showFilters.toggle()
-            } label: {
-                quickPill(icon: "camera.filters", label: vm.selectedFilter == .none ? "Filtre" : vm.selectedFilter.title, active: vm.showFilters || vm.selectedFilter != .none)
+                Button {
+                    vm.openSaveFolder()
+                } label: {
+                    quickPill(icon: "folder", label: "Klasör", active: false)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-
-            Button {
-                vm.openSaveFolder()
-            } label: {
-                quickPill(icon: "folder", label: "Klasör", active: false)
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, usesLiquidGlass ? 4 : 8)
+            .frame(maxWidth: .infinity)
+            .background(usesLiquidGlass ? Color.clear : Color.black.opacity(0.95))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .background(Color.black.opacity(0.95))
     }
 
     private func quickPill(icon: String, label: String, active: Bool) -> some View {
@@ -2699,10 +3423,16 @@ struct ContentView: View {
             Text(label)
                 .font(.system(size: 11, weight: .medium))
         }
-        .foregroundStyle(active ? Color.iosYellow : .white.opacity(0.9))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(active ? Color.iosYellow.opacity(0.16) : Color.white.opacity(0.1), in: Capsule())
+        .foregroundStyle(active ? Color.iosYellow : .white.opacity(0.94))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .adaptiveGlass(
+            shape: .capsule,
+            tint: active ? Color.iosYellow.opacity(0.24) : nil,
+            interactive: true,
+            clear: true,
+            fallbackFill: active ? Color.iosYellow.opacity(0.16) : Color.white.opacity(0.1)
+        )
     }
 
     // MARK: Viewfinder
@@ -2713,6 +3443,13 @@ struct ContentView: View {
                 permissionDeniedView
             } else {
                 LivePreviewView(surface: vm.previewSurface)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            vm.zoomFactor = 1.0
+                            pinchBaseZoom = 1.0
+                        }
+                    }
                     .gesture(
                         MagnificationGesture()
                             .onChanged { value in
@@ -2723,7 +3460,32 @@ struct ContentView: View {
                             }
                     )
 
-                if !vm.hasFirstFrame {
+                if let error = vm.cameraError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "video.slash.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                        Text(error)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 340)
+                        HStack(spacing: 10) {
+                            Button("Tekrar Dene") {
+                                vm.retryCamera()
+                            }
+                            .adaptiveProminentButtonStyle()
+
+                            Button("Ayarları Aç") {
+                                vm.openPrivacySettings()
+                            }
+                            .controlSize(.regular)
+                        }
+                    }
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.opacity(0.88))
+                } else if !vm.hasFirstFrame {
                     VStack(spacing: 10) {
                         ProgressView()
                             .controlSize(.small)
@@ -2731,6 +3493,9 @@ struct ContentView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .adaptiveGlass(shape: .roundedRect(16), clear: true, fallbackFill: .clear)
                     .allowsHitTesting(false)
                 }
 
@@ -2756,8 +3521,12 @@ struct ContentView: View {
                         .monospacedDigit()
                         .foregroundStyle(.white)
                         .frame(width: 148, height: 148)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 1))
+                        .adaptiveGlass(
+                            shape: .circle,
+                            clear: false,
+                            fallbackFill: .black.opacity(0.45),
+                            fallbackStroke: .white.opacity(0.25)
+                        )
                         .transition(.scale.combined(with: .opacity))
                 }
 
@@ -2766,110 +3535,131 @@ struct ContentView: View {
                         Text(status)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.65), in: Capsule())
-                            .padding(.top, 12)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .adaptiveGlass(
+                                shape: .capsule,
+                                clear: true,
+                                fallbackFill: .black.opacity(0.65)
+                            )
+                            .padding(.top, usesLiquidGlass ? (vm.showQuickDrawer ? 104 : 62) : 12)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                     Spacer()
 
-                    if showZoomDial {
-                        ZoomArcDial(
-                            zoom: Binding(
-                                get: { vm.zoomFactor },
-                                set: {
-                                    vm.zoomFactor = $0
-                                    pinchBaseZoom = vm.zoomFactor
+                    if vm.cameraError == nil {
+                        let bottomInset: CGFloat = usesLiquidGlass
+                            ? (vm.showFilters ? 236 : 148)
+                            : 14
+                        if showZoomDial {
+                            ZoomArcDial(
+                                zoom: Binding(
+                                    get: { vm.zoomFactor },
+                                    set: {
+                                        vm.zoomFactor = $0
+                                        pinchBaseZoom = vm.zoomFactor
+                                    }
+                                ),
+                                onDragStart: { zoomDismissTask?.cancel() },
+                                onDragEnd: { scheduleZoomDialDismiss() },
+                                onClose: {
+                                    zoomDismissTask?.cancel()
+                                    showZoomDial = false
                                 }
-                            ),
-                            onDragStart: { zoomDismissTask?.cancel() },
-                            onDragEnd: { scheduleZoomDialDismiss() },
-                            onClose: {
-                                zoomDismissTask?.cancel()
-                                showZoomDial = false
-                            }
-                        )
-                        .padding(.bottom, 6)
-                        .transition(.scale(scale: 0.9, anchor: .bottom).combined(with: .opacity))
-                    } else {
-                        zoomPresetCapsule
-                            .padding(.bottom, 14)
-                            .transition(.opacity)
+                            )
+                            .padding(.bottom, usesLiquidGlass ? (bottomInset - 6) : 6)
+                            .transition(.scale(scale: 0.9, anchor: .bottom).combined(with: .opacity))
+                        } else {
+                            zoomPresetCapsule
+                                .padding(.bottom, bottomInset)
+                                .transition(.opacity)
+                        }
                     }
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .padding(.horizontal, 6)
+        .clipShape(RoundedRectangle(cornerRadius: usesLiquidGlass ? (vm.fillLightEnabled ? 18 : 0) : 12, style: .continuous))
+        .padding(.horizontal, usesLiquidGlass ? 0 : 6)
     }
 
     private var zoomPresetCapsule: some View {
-        HStack(spacing: 6) {
-            ForEach([1.0, 1.5, 2.0, 3.0], id: \.self) { level in
-                let selected = abs(vm.zoomFactor - level) < 0.12
-                let labelText: String = {
-                    if level == floor(level) {
-                        return selected ? "\(Int(level))×" : "\(Int(level))"
-                    }
-                    return selected ? String(format: "%.1f×", level) : String(format: "%.1f", level)
-                }()
+        AdaptiveGlassContainer(spacing: 4) {
+            HStack(spacing: 6) {
+                ForEach([1.0, 1.5, 2.0, 3.0], id: \.self) { level in
+                    let selected = abs(vm.zoomFactor - level) < 0.12
+                    let labelText: String = {
+                        if level == floor(level) {
+                            return selected ? "\(Int(level))×" : "\(Int(level))"
+                        }
+                        return selected ? String(format: "%.1f×", level) : String(format: "%.1f", level)
+                    }()
 
-                Text(labelText)
-                    .font(.system(size: selected ? 11.5 : 10.5, weight: selected ? .bold : .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(selected ? Color.iosYellow : .white)
-                    .frame(width: selected ? 34 : 28, height: selected ? 34 : 28)
-                    .background(Color.black.opacity(selected ? 0.65 : 0.35), in: Circle())
-                    .overlay(Circle().stroke(selected ? Color.iosYellow.opacity(0.45) : .clear, lineWidth: 1))
-                    .contentShape(Circle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                if !zoomGestureActive {
-                                    zoomGestureActive = true
-                                    zoomHoldStart = vm.zoomFactor
-                                    zoomDismissTask?.cancel()
-                                    zoomHoldTask?.cancel()
-                                    zoomHoldTask = Task { @MainActor in
-                                        try? await Task.sleep(for: .milliseconds(200))
-                                        if !Task.isCancelled && zoomGestureActive && !showZoomDial {
-                                            showZoomDial = true
+                    Text(labelText)
+                        .font(.system(size: selected ? 11.5 : 10.5, weight: selected ? .bold : .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(selected ? Color.iosYellow : .white)
+                        .frame(width: selected ? 34 : 28, height: selected ? 34 : 28)
+                        .background(
+                            usesLiquidGlass
+                                ? Color.black.opacity(selected ? 0.35 : 0.0)
+                                : Color.black.opacity(selected ? 0.65 : 0.35),
+                            in: Circle()
+                        )
+                        .overlay(Circle().stroke(selected ? Color.iosYellow.opacity(0.45) : .clear, lineWidth: 1))
+                        .contentShape(Circle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    if !zoomGestureActive {
+                                        zoomGestureActive = true
+                                        zoomHoldStart = vm.zoomFactor
+                                        zoomDismissTask?.cancel()
+                                        zoomHoldTask?.cancel()
+                                        zoomHoldTask = Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(200))
+                                            if !Task.isCancelled && zoomGestureActive && !showZoomDial {
+                                                showZoomDial = true
+                                            }
                                         }
                                     }
-                                }
 
-                                if abs(value.translation.width) > 6 {
+                                    if abs(value.translation.width) > 6 {
+                                        zoomHoldTask?.cancel()
+                                        if !showZoomDial {
+                                            showZoomDial = true
+                                        }
+                                        let delta = -Double(value.translation.width) / 105.0
+                                        let updated = min(max(zoomHoldStart + delta, 1.0), 4.0)
+                                        vm.zoomFactor = updated
+                                        pinchBaseZoom = updated
+                                    }
+                                }
+                                .onEnded { _ in
                                     zoomHoldTask?.cancel()
-                                    if !showZoomDial {
-                                        showZoomDial = true
+                                    let dialIsOpen = showZoomDial
+                                    zoomGestureActive = false
+                                    if !dialIsOpen {
+                                        withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
+                                            vm.zoomFactor = level
+                                            pinchBaseZoom = level
+                                        }
+                                    } else {
+                                        scheduleZoomDialDismiss()
                                     }
-                                    let delta = -Double(value.translation.width) / 105.0
-                                    let updated = min(max(zoomHoldStart + delta, 1.0), 4.0)
-                                    vm.zoomFactor = updated
-                                    pinchBaseZoom = updated
                                 }
-                            }
-                            .onEnded { _ in
-                                zoomHoldTask?.cancel()
-                                let dialIsOpen = showZoomDial
-                                zoomGestureActive = false
-                                if !dialIsOpen {
-                                    withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
-                                        vm.zoomFactor = level
-                                        pinchBaseZoom = level
-                                    }
-                                } else {
-                                    scheduleZoomDialDismiss()
-                                }
-                            }
-                    )
+                        )
+                }
             }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .adaptiveGlass(
+                shape: .capsule,
+                interactive: true,
+                clear: true,
+                fallbackFill: Color.black.opacity(0.32)
+            )
+            .help("Tıkla: hızlı zoom • Basılı tut veya sürükle: yarım daire ince zoom • Çift tık (görüntü): sıfırla")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.32), in: Capsule())
-        .help("Tıkla: hızlı zoom • Basılı tut veya sürükle: yarım daire ince zoom")
     }
 
     private func scheduleZoomDialDismiss() {
@@ -2909,136 +3699,173 @@ struct ContentView: View {
                                     }
                                 }
                                 .frame(width: 64, height: 44)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(selected ? Color.iosYellow : Color.white.opacity(0.16), lineWidth: selected ? 2 : 0.75)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(selected ? Color.iosYellow : Color.white.opacity(0.18), lineWidth: selected ? 2 : 0.75)
                                 )
 
                                 Text(filter.title)
                                     .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? Color.iosYellow : .white.opacity(0.85))
+                                    .foregroundStyle(selected ? Color.iosYellow : .white.opacity(0.88))
                             }
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .frame(minWidth: geo.size.width, alignment: .center)
             }
         }
         .frame(height: 70)
     }
 
-    // MARK: iOS Bottom Control Deck (Tam Ortalanmış Deklanşör)
+    // MARK: iOS / Tahoe Bottom Control Deck
 
     private var iosBottomDeck: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 28) {
-                ForEach(CaptureMode.allCases) { m in
-                    let isSelected = vm.mode == m
-                    Button {
-                        if !vm.isRecording {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                vm.mode = m
+            AdaptiveGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(CaptureMode.allCases) { m in
+                        let isSelected = vm.mode == m
+                        Button {
+                            if !vm.isRecording {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    vm.mode = m
+                                }
                             }
+                        } label: {
+                            Text(m.title)
+                                .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
+                                .tracking(1.1)
+                                .foregroundStyle(isSelected ? Color.iosYellow : .white.opacity(0.75))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(
+                                    usesLiquidGlass && isSelected ? Color.black.opacity(0.26) : Color.clear,
+                                    in: Capsule()
+                                )
                         }
-                    } label: {
-                        Text(m.title)
-                            .font(.system(size: 12, weight: isSelected ? .bold : .medium))
-                            .tracking(1.1)
-                            .foregroundStyle(isSelected ? Color.iosYellow : .white.opacity(0.62))
+                        .buttonStyle(.plain)
+                        .disabled(vm.isRecording)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isRecording)
                 }
+                .padding(usesLiquidGlass ? 3 : 0)
+                .adaptiveGlass(
+                    shape: .capsule,
+                    clear: true,
+                    fallbackFill: .clear
+                )
             }
-            .padding(.top, 12)
+            .padding(.top, usesLiquidGlass ? 0 : 12)
 
             ZStack {
-                // Sol & Sağ kontroller
-                HStack(alignment: .center) {
-                    Button {
-                        vm.refreshMediaLibraryAsync()
-                        vm.showGallery = true
-                    } label: {
-                        Group {
-                            if let thumb = vm.latestThumbnail {
-                                Image(nsImage: thumb)
-                                    .resizable()
-                                    .scaledToFill()
-                            } else {
-                                Image(systemName: "photo.on.rectangle")
-                                    .font(.system(size: 18, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.8))
+                AdaptiveGlassContainer(spacing: 12) {
+                    HStack(alignment: .center) {
+                        Button {
+                            vm.refreshMediaLibraryAsync()
+                            vm.showGallery = true
+                        } label: {
+                            Group {
+                                if let thumb = vm.latestThumbnail {
+                                    Image(nsImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    Image(systemName: "photo.on.rectangle")
+                                        .font(.system(size: 18, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.88))
+                                }
                             }
+                            .frame(width: 50, height: 50)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .adaptiveGlass(
+                                shape: .roundedRect(12),
+                                interactive: true,
+                                clear: true,
+                                fallbackFill: Color.white.opacity(0.1),
+                                fallbackStroke: .white.opacity(0.24)
+                            )
                         }
-                        .frame(width: 50, height: 50)
-                        .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(.white.opacity(0.24), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Galeri & Düzenleme")
+                        .buttonStyle(.plain)
+                        .help("Galeri & Düzenleme")
 
-                    Spacer()
+                        Spacer()
 
-                    if vm.isRecording {
-                        HStack(spacing: 10) {
-                            Button {
-                                vm.togglePauseRecording()
-                            } label: {
-                                Image(systemName: vm.isPaused ? "play.fill" : "pause.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(vm.isPaused ? Color.iosYellow : .white)
-                                    .frame(width: 44, height: 44)
-                                    .background(.white.opacity(0.14), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(vm.isPaused ? "Devam Et (⇧⌘P)" : "Duraklat (⇧⌘P)")
+                        if vm.isRecording {
+                            HStack(spacing: 10) {
+                                Button {
+                                    vm.togglePauseRecording()
+                                } label: {
+                                    Image(systemName: vm.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(vm.isPaused ? Color.iosYellow : .white)
+                                        .frame(width: 46, height: 46)
+                                        .adaptiveGlass(
+                                            shape: .circle,
+                                            tint: vm.isPaused ? Color.iosYellow.opacity(0.26) : nil,
+                                            interactive: true,
+                                            clear: true,
+                                            fallbackFill: .white.opacity(0.14)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(vm.isPaused ? "Devam Et (⇧⌘P)" : "Duraklat (⇧⌘P)")
 
-                            Button {
-                                vm.takeSnapshotDuringRecording()
-                            } label: {
-                                Circle()
-                                    .fill(.white)
-                                    .frame(width: 42, height: 42)
-                                    .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 2))
+                                Button {
+                                    vm.takeSnapshotDuringRecording()
+                                } label: {
+                                    Circle()
+                                        .fill(.white)
+                                        .frame(width: 42, height: 42)
+                                        .overlay(Circle().stroke(.black.opacity(0.25), lineWidth: 2))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Kayıt Esnasında Fotoğraf Çek")
                             }
-                            .buttonStyle(.plain)
-                            .help("Kayıt Esnasında Fotoğraf Çek")
-                        }
-                    } else {
-                        HStack(spacing: 10) {
-                            Button {
-                                vm.showFilters.toggle()
-                            } label: {
-                                Image(systemName: "camera.filters")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle((vm.showFilters || vm.selectedFilter != .none) ? Color.iosYellow : .white.opacity(0.85))
-                                    .frame(width: 44, height: 44)
-                                    .background(.white.opacity(0.11), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Filtreler (⇧⌘F)")
+                        } else {
+                            HStack(spacing: 10) {
+                                Button {
+                                    vm.showFilters.toggle()
+                                } label: {
+                                    Image(systemName: "camera.filters")
+                                        .font(.system(size: 17, weight: .medium))
+                                        .foregroundStyle((vm.showFilters || vm.selectedFilter != .none) ? Color.iosYellow : .white.opacity(0.9))
+                                        .frame(width: 46, height: 46)
+                                        .adaptiveGlass(
+                                            shape: .circle,
+                                            tint: (vm.showFilters || vm.selectedFilter != .none) ? Color.iosYellow.opacity(0.24) : nil,
+                                            interactive: true,
+                                            clear: true,
+                                            fallbackFill: .white.opacity(0.11)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Filtreler (⇧⌘F)")
 
-                            Button {
-                                vm.toggleMirror()
-                            } label: {
-                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(vm.isMirrored ? Color.iosYellow : .white)
-                                    .frame(width: 50, height: 50)
-                                    .background(vm.isMirrored ? Color.iosYellow.opacity(0.16) : Color.white.opacity(0.14), in: Circle())
-                                    .overlay(Circle().stroke(vm.isMirrored ? Color.iosYellow.opacity(0.55) : .clear, lineWidth: 1))
+                                Button {
+                                    vm.toggleMirror()
+                                } label: {
+                                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
+                                        .font(.system(size: 17, weight: .medium))
+                                        .foregroundStyle(vm.isMirrored ? Color.iosYellow : .white)
+                                        .frame(width: 50, height: 50)
+                                        .adaptiveGlass(
+                                            shape: .circle,
+                                            tint: vm.isMirrored ? Color.iosYellow.opacity(0.24) : nil,
+                                            interactive: true,
+                                            clear: true,
+                                            fallbackFill: vm.isMirrored ? Color.iosYellow.opacity(0.16) : Color.white.opacity(0.14),
+                                            fallbackStroke: vm.isMirrored ? Color.iosYellow.opacity(0.55) : .clear
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Kamerayı Aynala (⇧⌘M)")
                             }
-                            .buttonStyle(.plain)
-                            .help("Kamerayı Aynala (⇧⌘M)")
                         }
                     }
                 }
 
-                // Deklanşör her durumda tam ortada
                 Button {
                     withAnimation(.easeOut(duration: 0.08)) { shutterPressed = true }
                     vm.handlePrimaryAction()
@@ -3070,7 +3897,7 @@ struct ContentView: View {
             }
             .frame(height: 76)
             .padding(.horizontal, 28)
-            .padding(.bottom, 16)
+            .padding(.bottom, usesLiquidGlass ? 6 : 16)
         }
     }
 
@@ -3093,8 +3920,8 @@ struct ContentView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .background(.white.opacity(0.08), in: Circle())
+                            .frame(width: 24, height: 24)
+                            .adaptiveGlass(shape: .circle, interactive: true, clear: true, fallbackFill: .white.opacity(0.08))
                     }
                     .buttonStyle(.plain)
                 }
@@ -3221,7 +4048,7 @@ struct ContentView: View {
                             .controlSize(.small)
                     }
                 }
-                
+
                 Divider().opacity(0.35)
 
                 inspectorSection(L("Dil", "Language")) {
@@ -3236,10 +4063,19 @@ struct ContentView: View {
             }
             .padding(16)
         }
-        .frame(width: 276)
-        .background(Color(white: 0.11))
+        .frame(width: 280)
+        .adaptiveGlass(
+            shape: .roundedRect(usesLiquidGlass ? 20 : 0),
+            clear: false,
+            fallbackFill: Color(white: 0.11)
+        )
+        .padding(.vertical, usesLiquidGlass ? 10 : 0)
+        .padding(.trailing, usesLiquidGlass ? 10 : 0)
+        .padding(.leading, usesLiquidGlass ? 8 : 0)
         .overlay(alignment: .leading) {
-            Rectangle().fill(.white.opacity(0.1)).frame(width: 1)
+            if !usesLiquidGlass {
+                Rectangle().fill(.white.opacity(0.1)).frame(width: 1)
+            }
         }
     }
 
@@ -3288,7 +4124,7 @@ struct ContentView: View {
             Button("Sistem Ayarlarını Aç") {
                 vm.openPrivacySettings()
             }
-            .buttonStyle(.borderedProminent)
+            .adaptiveProminentButtonStyle()
             .controlSize(.large)
         }
         .padding(32)
@@ -3298,6 +4134,19 @@ struct ContentView: View {
         Group {
             Button("") { if !vm.showGallery { vm.handlePrimaryAction() } }
                 .keyboardShortcut(.space, modifiers: [])
+            Button("") {
+                guard !vm.showGallery else { return }
+                if showZoomDial {
+                    showZoomDial = false
+                } else if vm.showInspector {
+                    vm.showInspector = false
+                } else if vm.showFilters {
+                    vm.showFilters = false
+                } else if vm.showQuickDrawer {
+                    vm.showQuickDrawer = false
+                }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
             Button("") { vm.toggleMirror() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
             Button("") {
@@ -3600,37 +4449,49 @@ struct GallerySheet: View {
                 }
 
                 if let index, filteredItems.count > 1 {
-                    HStack {
-                        if index > 0 {
-                            Button {
-                                let prev = filteredItems[index - 1]
-                                setupPlayer(for: prev)
-                                route = .viewer(prev)
-                            } label: {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(.black.opacity(0.55), in: Circle())
+                    AdaptiveGlassContainer(spacing: 12) {
+                        HStack {
+                            if index > 0 {
+                                Button {
+                                    let prev = filteredItems[index - 1]
+                                    setupPlayer(for: prev)
+                                    route = .viewer(prev)
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 36, height: 36)
+                                        .adaptiveGlass(
+                                            shape: .circle,
+                                            interactive: true,
+                                            clear: true,
+                                            fallbackFill: .black.opacity(0.55)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.leading, 14)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.leading, 14)
-                        }
-                        Spacer()
-                        if index < filteredItems.count - 1 {
-                            Button {
-                                let next = filteredItems[index + 1]
-                                setupPlayer(for: next)
-                                route = .viewer(next)
-                            } label: {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(.black.opacity(0.55), in: Circle())
+                            Spacer()
+                            if index < filteredItems.count - 1 {
+                                Button {
+                                    let next = filteredItems[index + 1]
+                                    setupPlayer(for: next)
+                                    route = .viewer(next)
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 36, height: 36)
+                                        .adaptiveGlass(
+                                            shape: .circle,
+                                            interactive: true,
+                                            clear: true,
+                                            fallbackFill: .black.opacity(0.55)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 14)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 14)
                         }
                     }
                 }
@@ -3652,9 +4513,7 @@ struct GallerySheet: View {
                     Label("Düzenle", systemImage: "slider.horizontal.3")
                         .font(.system(size: 12.5, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.iosYellow)
-                .foregroundStyle(.black)
+                .adaptiveProminentButtonStyle()
                 .controlSize(.regular)
 
                 Spacer()
@@ -3731,7 +4590,7 @@ struct GalleryGridTile: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
-                .background(.black.opacity(0.65), in: Capsule())
+                .adaptiveGlass(shape: .capsule, clear: true, fallbackFill: .black.opacity(0.65))
                 .padding(6)
             }
         }
@@ -3824,6 +4683,9 @@ struct PhotoEditorView: View {
                             .resizable()
                             .scaledToFit()
                             .padding(18)
+                    } else if let errorMessage {
+                        Text(errorMessage)
+                            .foregroundStyle(.secondary)
                     } else {
                         ProgressView("Yükleniyor…")
                     }
@@ -3931,16 +4793,14 @@ struct PhotoEditorView: View {
                 Button("Üzerine Kaydet") {
                     save(overwrite: true)
                 }
-                .disabled(isSaving)
+                .disabled(isSaving || sourceCI == nil)
                 .controlSize(.regular)
 
                 Button("Yeni Kopya Kaydet") {
                     save(overwrite: false)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.iosYellow)
-                .foregroundStyle(.black)
-                .disabled(isSaving)
+                .adaptiveProminentButtonStyle()
+                .disabled(isSaving || sourceCI == nil)
                 .controlSize(.regular)
             }
             .padding(.horizontal, 18)
@@ -3952,7 +4812,11 @@ struct PhotoEditorView: View {
             let loaded = await Task.detached(priority: .userInitiated) {
                 CIImage(contentsOf: url, options: [.applyOrientationProperty: true]).map { SendableBox(value: $0) }
             }.value
-            sourceCI = loaded?.value
+            guard let loaded else {
+                errorMessage = "Fotoğraf dosyası açılamadı."
+                return
+            }
+            sourceCI = loaded.value
             schedulePreviewRender()
         }
         .onChange(of: edit) { _, _ in
@@ -4064,6 +4928,9 @@ struct VideoEditorView: View {
                                 .saturation(edit.filter.previewSaturation * edit.saturation)
                                 .colorMultiply(edit.filter.previewTintColor)
                                 .clipped()
+                        } else if let errorMessage {
+                            Text(errorMessage)
+                                .foregroundStyle(.secondary)
                         } else {
                             ProgressView("Video yükleniyor…")
                         }
@@ -4216,9 +5083,7 @@ struct VideoEditorView: View {
                 Button("Yeni Video Kaydet") {
                     exportEditedVideo()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.iosYellow)
-                .foregroundStyle(.black)
+                .adaptiveProminentButtonStyle()
                 .disabled(isExporting || duration <= 0.1)
                 .controlSize(.regular)
             }
@@ -4236,6 +5101,8 @@ struct VideoEditorView: View {
                 edit.trimStart = 0
                 edit.trimEnd = secs
                 loadFilmstrip(for: asset, totalSeconds: secs)
+            } else {
+                errorMessage = "Video süresi okunamadı."
             }
         }
         .onDisappear {
@@ -4248,6 +5115,7 @@ struct VideoEditorView: View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
             let safeDur = max(0.2, duration)
+            let minGap = min(0.25, safeDur * 0.5)
             let startRatio = min(max(0, edit.trimStart / safeDur), 1)
             let endRatio = min(max(startRatio + 0.01, edit.trimEnd / safeDur), 1)
             let startX = startRatio * w
@@ -4292,10 +5160,10 @@ struct VideoEditorView: View {
                     )
                     .offset(x: startX)
                     .gesture(
-                        DragGesture()
+                        DragGesture(coordinateSpace: .named("trimTimeline"))
                             .onChanged { value in
                                 let ratio = min(max(0, value.location.x / w), 1)
-                                let newStart = min(ratio * safeDur, edit.trimEnd - 0.25)
+                                let newStart = min(ratio * safeDur, edit.trimEnd - minGap)
                                 edit.trimStart = max(0, newStart)
                                 player?.seek(to: CMTime(seconds: edit.trimStart, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
                             }
@@ -4311,15 +5179,16 @@ struct VideoEditorView: View {
                     )
                     .offset(x: max(0, endX - 12))
                     .gesture(
-                        DragGesture()
+                        DragGesture(coordinateSpace: .named("trimTimeline"))
                             .onChanged { value in
                                 let ratio = min(max(0, value.location.x / w), 1)
-                                let newEnd = max(ratio * safeDur, edit.trimStart + 0.25)
+                                let newEnd = max(ratio * safeDur, edit.trimStart + minGap)
                                 edit.trimEnd = min(safeDur, newEnd)
                                 player?.seek(to: CMTime(seconds: edit.trimEnd, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
                             }
                     )
             }
+            .coordinateSpace(name: "trimTimeline")
         }
     }
 
